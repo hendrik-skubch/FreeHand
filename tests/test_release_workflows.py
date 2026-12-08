@@ -52,6 +52,8 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
+    windows = job(source, "windows")
+    assert "runs-on: windows-latest" in windows and "tests/test_windows.py" in windows
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")
     commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates")

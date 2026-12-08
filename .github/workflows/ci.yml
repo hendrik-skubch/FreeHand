@@ -146,8 +146,37 @@ jobs:
       - run: |
           uv run --no-project --python 3.9 python -I -c "
           import sys; sys.path.insert(0, 'src/freehand/runtime')
-          import agent, providers, auth, shellenv, wsclient, calltrace
+          import agent, providers, auth, shellenv, wsclient, calltrace, filelock
           print('runtime imports on', sys.version.split()[0])"
+
+  # Native Windows: the model's commands run in PowerShell 7 (preinstalled on the runner). Most of the suite drives
+  # bash and pseudo-terminals, so this job runs the files that hold on Windows.
+  windows:
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked --extra dev --python 3.12
+      - run: >-
+          uv run --no-sync pytest -q --suite=core -o faulthandler_timeout=120 --durations=20
+          tests/test_azure.py tests/test_bedrock.py tests/test_compaction.py tests/test_connection_checks.py
+          tests/test_context_window.py tests/test_failures.py tests/test_fake_servers.py
+          tests/test_git_compare_urls.py tests/test_image_storage.py tests/test_interrupted_markdown_export.py
+          tests/test_invalid_session_metadata.py tests/test_limits.py tests/test_mcp_closed_stdout.py
+          tests/test_mcp_pagination.py tests/test_mcp_socket_paths.py tests/test_mcp_sse_completion.py
+          tests/test_mcp_stdout_json.py tests/test_meter.py tests/test_model_efforts.py tests/test_model_icons.py
+          tests/test_model_metadata.py tests/test_models_by_connection.py tests/test_next_question.py
+          tests/test_pr_hygiene.py tests/test_pricing_display.py tests/test_progress_settings.py
+          tests/test_provider_conformance.py tests/test_queue_withdrawal.py tests/test_release_dependencies.py
+          tests/test_retry.py tests/test_rewind_preview.py tests/test_service_tier.py
+          tests/test_session_title_fallback.py tests/test_signin_refresh_during_discovery.py
+          tests/test_skill_disable_model_invocation.py tests/test_steering.py tests/test_transport.py
+          tests/test_upstream_faults.py tests/test_web_daily.py tests/test_web_model_picker.py
+          tests/test_web_model_settings.py tests/test_web_retry.py tests/test_windows.py tests/test_wrap.py
+          tests/test_ws_proxy_ipv6.py
 
   install-script:
     needs: [scope, quality]
@@ -183,7 +212,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [scope, quality, core, browser, runtime-python39, install-script, desktop-dependencies]
+    needs: [scope, quality, core, browser, runtime-python39, windows, install-script, desktop-dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
