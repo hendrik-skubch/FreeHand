@@ -89,9 +89,9 @@ class Snapshots:
             self.git_dir.mkdir(parents=True, exist_ok=True)
             with open(self.git_dir / "freehand.lock", "a+") as f:
                 try:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
+                    from freehand.runtime import filelock
+                    filelock.lock(f)
+                except OSError:   # pragma: no cover  (no file lock here: the thread lock still holds)
                     pass
                 self._held = 1
                 try:

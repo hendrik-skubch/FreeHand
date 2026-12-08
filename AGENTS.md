@@ -20,8 +20,8 @@ browser suite to GitHub CI rather than running single-threaded `uv run pytest -q
 When changing `src/freehand/runtime/`, verify stdlib-only Python 3.9 imports:
 
 ```bash
-uv run --no-project --python 3.9 python -I -c \
-  "import sys; sys.path.insert(0, 'src/freehand/runtime'); import agent, providers, auth, shellenv, wsclient, calltrace"
+uv run --no-project --python 3.9 python -I -c "import sys; sys.path.insert(0, 'src/freehand/runtime')
+import agent, providers, auth, shellenv, wsclient, calltrace, filelock"
 ```
 
 When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps`, and

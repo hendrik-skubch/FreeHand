@@ -255,8 +255,13 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
-    proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+    from freehand.runtime import shellenv
+    try:
+        argv = shellenv.shell_argv(command)
+    except FileNotFoundError as exc:          # Windows without PowerShell 7
+        return 127, str(exc)
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, **shellenv.group_kwargs())
     if started:
         started(proc)
     chunks = output if output is not None else []
@@ -283,6 +288,11 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 def stop_shell(proc: Any) -> None:
     import signal
+    from freehand.runtime import shellenv
+    if shellenv.windows():                    # no SIGTERM to ask with: the tree goes at once
+        shellenv.kill_tree(proc)
+        proc.wait()
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(2)

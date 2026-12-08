@@ -20,14 +20,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
+from freehand.runtime import filelock
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
-
-try:
-    import fcntl
-except ImportError:  # Windows: no session lock to look at, and so no turn of another process to follow
-    fcntl = None  # type: ignore[assignment]
 
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
@@ -369,18 +365,18 @@ class Controller:
         """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
         with a shared lock let go at once, and only when there is reason to (see watch), since the other process
         could not take the lock in the moment this one holds it."""
-        if fcntl is None or self.busy:
+        if self.busy:
             return False
         try:
             fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
         except OSError:
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            filelock.lock(fd, exclusive=False, blocking=False)
         except OSError:
             return True
         else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            filelock.unlock(fd)
             return False
         finally:
             os.close(fd)

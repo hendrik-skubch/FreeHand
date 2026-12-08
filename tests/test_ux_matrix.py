@@ -57,14 +57,15 @@ def test_cli_rapid_interrupt_during_running_command_stays_clean(tmp_path, isolat
     assert "Recovered cleanly." in drv.out and "Traceback" not in drv.out
 
 
-def test_windows_shows_friendly_wsl2_guidance_instead_of_crashing(monkeypatch, capsys):
-    import sys
+def test_windows_without_powershell_7_says_how_to_install_it_instead_of_crashing(monkeypatch, capsys):
     from freehand import cli
+    from freehand.runtime import shellenv
 
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shellenv, "windows", lambda: True)
+    monkeypatch.setattr(shellenv, "powershell", lambda: None)
     rc = cli.main([])
     err = capsys.readouterr().err
-    assert rc == 2 and "WSL2" in err and "wsl --install" in err
+    assert rc == 2 and "PowerShell 7" in err and "winget install --id Microsoft.PowerShell" in err
     # --version still works cleanly on win32
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])

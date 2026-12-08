@@ -52,7 +52,10 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 
 ## Install
 
-Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2.
+Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2. On native Windows
+the CLI runs the model's commands in PowerShell 7 (`pwsh`, install with
+`winget install --id Microsoft.PowerShell --source winget`); the web interface's terminal panel and the desktop app
+are not available there yet.
 **Native Windows: coming soon.** Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
 see [desktop/README.md](desktop/README.md) for build details.
 

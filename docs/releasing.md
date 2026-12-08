@@ -63,7 +63,8 @@ npm run test:updates
 
 ## Platform targets
 
-- CLI and web: macOS and Linux, including Linux under WSL2. Native Windows: **coming soon**.
+- CLI and web: macOS and Linux, including Linux under WSL2. Native Windows: the CLI (interactive and `-p`), with
+  commands in PowerShell 7; the web terminal panel and the desktop app not yet.
 - Desktop: macOS Apple Silicon/Intel and Linux x64; the release matrix uses native macOS runners and Ubuntu 24.04.
   Linux outputs are AppImage, deb and x86_64 RPM (for Fedora). The Ubuntu runner installs `rpm` and `xz-utils`
   for RPM packaging. All three formats are kept as workflow artifacts and, when `publish` is enabled, uploaded

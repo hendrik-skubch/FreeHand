@@ -16,13 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, filelock, providers, shellenv
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -220,13 +215,11 @@ def _settings_lock() -> Iterator[None]:
     home = auth.home()
     home.mkdir(parents=True, exist_ok=True)
     with open(home / "config.lock", "a+") as f:
-        if fcntl:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        filelock.lock(f)
         try:
             yield
         finally:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_UN)
+            filelock.unlock(f)
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -745,17 +738,23 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    import fcntl
     # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
     # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
     (d / ".state").mkdir(exist_ok=True)
+    busy = "the model is working in that session in another Freehand; stop it there first"
     with open(d / ".state" / "session.lock", "a+") as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            filelock.lock(f, blocking=False)
         except BlockingIOError:
-            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                               "first") from None
+            raise RuntimeError(busy) from None
+        if not shellenv.windows():
+            return _move_to_trash(d)
+    # Windows cannot move a folder with a file open in it, so the lock is let go first. A turn starting in the moment
+    # between holds its session.lock open, and then the move fails instead.
+    try:
         return _move_to_trash(d)
+    except PermissionError:
+        raise RuntimeError(busy) from None
 
 
 def _move_to_trash(d: Path) -> Path:
@@ -980,9 +979,11 @@ def project_files(cwd: Path) -> list[Path]:
 def environment(cwd: Path) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
-    shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
-             f"date: {time.strftime('%Y-%m-%d')}"]
+    if shellenv.shell_kind() == "powershell":
+        shell_line = "shell: pwsh (commands run in PowerShell 7: pwsh -NoProfile)"
+    else:
+        shell_line = f"shell: {Path(os.environ.get('SHELL') or 'sh').name} (commands run in bash -lc)"
+    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", shell_line, f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
         lines.append(f"git repository: {root}")
@@ -1071,7 +1072,7 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     from freehand import mcp
     names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
-        parts.append(mcp.note(names, own_command() + " mcp"))
+        parts.append(mcp.note(names, own_command() + " mcp", shellenv.shell_kind()))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
 
 
@@ -1084,4 +1085,6 @@ def own_command() -> str:
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
+    if shellenv.shell_kind() == "powershell":  # PowerShell runs a quoted path only after the call operator
+        return "& '" + sys.executable.replace("'", "''") + "' -m freehand"
     return f"{shlex.quote(sys.executable)} -m freehand"

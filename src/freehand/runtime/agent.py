@@ -31,7 +31,6 @@ import os
 import random
 import re
 import shutil
-import signal
 import socket
 import ssl
 import subprocess
@@ -45,17 +44,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
     from . import shellenv as _shellenv
+    from . import filelock as _filelock
     from . import calltrace as _trace
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -64,6 +59,7 @@ except ImportError:                    # run as a script (container mode): its o
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
+    import filelock as _filelock  # noqa: E402
     import calltrace as _trace  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
@@ -270,10 +266,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root") -> list[dict[str, Any]]:
-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
-    specs = _tool_specs(user)
+def tool_specs(user: str = "root", shell: str = "bash") -> list[dict[str, Any]]:
+    """The one tool, bash, or powershell on Windows (*shell*). Its description names the account commands run as (root
+    in most task containers)."""
+    specs = _tool_specs(user) if shell == "bash" else _powershell_specs(user)
     params = specs[0]["parameters"]
+    ps = shell == "powershell"
     params["properties"]["description"] = {
         "type": "string",
         "description": (
@@ -286,9 +284,12 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
             "ls → 'List files in current directory'; git status → 'Show working tree status'; "
             "npm install → 'Install package dependencies'. "
             "For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to "
-            "clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; "
-            "git reset --hard origin/main → 'Discard all local changes and match remote main'; "
-            "curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
+            "clarify what they do: "
+            + ("Get-ChildItem -Recurse -Filter *.tmp | Remove-Item → 'Find and delete temporary files recursively'; "
+               if ps else "find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; ")
+            + "git reset --hard origin/main → 'Discard all local changes and match remote main'; "
+            + ("(Invoke-RestMethod url).data → 'Fetch JSON from URL and extract data array elements'." if ps else
+               "curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'.")
         ),
     }
     params["required"].append("description")
@@ -318,6 +319,33 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
     ]
 
 
+def _powershell_specs(user: str) -> list[dict[str, Any]]:
+    """Windows: the same tool in PowerShell 7's terms."""
+    return [
+    {
+        "type": "function",
+        "name": "powershell",
+        "description": (
+            f"Run a PowerShell 7 command (pwsh -NoProfile) as {user} in the workdir from config.json. Returns combined "
+            "stdout+stderr and the exit code; the process tree is killed after timeout_s seconds (default from "
+            "config.json). For a job that should keep running, start it detached and log to files: "
+            "Start-Process PROGRAM -ArgumentList 'ARGS' -WindowStyle Hidden -RedirectStandardOutput LOG "
+            "-RedirectStandardError ERR  then read LOG later."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+    ]
+
+
+SHELL_TOOLS = ("bash", "powershell")   # the model's name for the tool; the journal and displays call both "bash"
 TOOLS: list[dict[str, Any]] = tool_specs("root")
 
 
@@ -363,7 +391,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {"bash": ("command",), "powershell": ("command",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -378,9 +406,9 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
     if missing:
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
-    t = args.get("timeout_s") if name == "bash" else None
+    t = args.get("timeout_s") if name in SHELL_TOOLS else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
-        return "bash: timeout_s must be a number of seconds; nothing was run"
+        return f"{name}: timeout_s must be a number of seconds; nothing was run"
     return None
 
 
@@ -759,8 +787,13 @@ class Agent:
         self.provider: Any = _providers.get(None)
 
     @property
+    def shell(self) -> str:
+        """The model's name for the command tool: what it runs in."""
+        return _shellenv.shell_kind()
+
+    @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        return tool_specs(self.user, self.shell)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -799,10 +832,7 @@ class Agent:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            _shellenv.kill_tree(proc)
         if abort is not None:
             try:
                 abort()
@@ -918,6 +948,8 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
+        if self.shell != "bash":               # prompt.md names the tool the model has; on Windows it is another
+            self.prompt = self.prompt.replace("Tool: bash.", f"Tool: {self.shell}.", 1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1492,14 +1524,16 @@ class Agent:
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
         cmd = str(args.get("command") or "")
+        tool = self.shell
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
             timeout = int(float(raw_timeout))
         except (TypeError, ValueError):
-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+            return (f"{tool}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                    "the command was not run")
         if timeout < 1 or timeout > 86400:
-            return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+            return f"{tool}: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
         cwd = self.cfg.get("workdir") or "/app"
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
@@ -1508,39 +1542,32 @@ class Agent:
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
-                return f"bash: blocked by hook: {blocked}"
+                return f"{tool}: blocked by hook: {blocked}"
+        try:                                   # PowerShell runs the command from a .ps1 beside its output
+            argv = _shellenv.shell_argv(cmd, outfile.with_suffix(".ps1"))
+        except FileNotFoundError as exc:
+            return f"{tool}: {exc}; the command was not run"
         t1 = now()
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            argv = [shell, "-lc", cmd]
             p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+                                 stdin=subprocess.DEVNULL, env=env, **_shellenv.group_kwargs())
             with self._cancel_lock:
                 self._proc = p
                 cancelled = self._cancel.is_set()
             if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                _shellenv.kill_tree(p)
             killed = False
             try:
                 rc = p.wait(timeout=timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _shellenv.kill_tree(p)
                 p.wait()
                 raise
             except subprocess.TimeoutExpired:
                 killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _shellenv.kill_tree(p)
                 rc = p.wait()
             finally:
                 with self._cancel_lock:
@@ -1563,6 +1590,8 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
+        if tool == "powershell":               # Windows line ends: a stray \r on every line is noise to the model
+            text = text.replace("\r\n", "\n")
         self.meta["bash_calls"] += 1
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
@@ -1572,19 +1601,16 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        if fcntl is None:
-            yield
-            return
         self.state_dir.mkdir(parents=True, exist_ok=True)
         with open(self.state_dir / "session.lock", "a+") as f:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _filelock.lock(f, blocking=False)
             except BlockingIOError:
                 raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
             try:
                 yield
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                _filelock.unlock(f)
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:
@@ -1823,13 +1849,17 @@ class Agent:
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
+                # The command tool is "bash" to the journal and displays, whatever its name for the model (powershell)
+                shell = name == self.shell
+                kind = "bash" if shell else name
+                # whole: replay and traces need it
+                self.journal("tool_call", tool=kind, args=json.dumps(args, ensure_ascii=False))
                 # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                self.observe("tool_start", name=kind, args=args,
+                             output=str(self.out_path(k)) if shell and result is None else None)
                 if result is None:
                     try:
-                        if name == "bash":
+                        if shell:
                             result = self.tool_bash(args, k)
                         else:
                             result = f"unknown tool {name}"
@@ -1837,9 +1867,9 @@ class Agent:
                         raise
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
+                        self.journal("tool_error", tool=kind, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                self.observe("tool_end", name=kind, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
