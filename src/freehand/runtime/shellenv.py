@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -126,3 +127,19 @@ def kill_tree(proc: Any) -> None:
         os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
     except OSError:
         pass
+
+
+# Python before 3.15 on Windows cannot interrupt one long wait (a process, a lock, a queue) with Ctrl+C: the
+# KeyboardInterrupt comes when the wait ends. Short waits in a loop let it through.
+SLICE_S = 0.25
+
+
+def wait(proc: Any, timeout: float) -> int:
+    """proc.wait(timeout) that Ctrl+C interrupts on every OS; raises subprocess.TimeoutExpired."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return proc.wait(timeout=max(0.0, min(SLICE_S, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, timeout) from None

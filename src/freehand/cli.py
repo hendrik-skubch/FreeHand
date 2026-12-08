@@ -265,6 +265,9 @@ def cmd_login(args: argparse.Namespace) -> int:
     except auth.AuthError as exc:
         print(f"Sign-in failed: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("\nSign-in cancelled.", file=sys.stderr)
+        return 1
     print(f"Signed in with ChatGPT as {acct.get('email') or acct['subject']}.")
     if not acct.get("plan_usage"):
         print("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. Run "

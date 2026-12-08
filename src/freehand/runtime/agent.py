@@ -1560,7 +1560,7 @@ class Agent:
                 _shellenv.kill_tree(p)
             killed = False
             try:
-                rc = p.wait(timeout=timeout)
+                rc = _shellenv.wait(p, timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
                 _shellenv.kill_tree(p)
                 p.wait()

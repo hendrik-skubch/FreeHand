@@ -118,10 +118,14 @@ class Stdio:
             raise McpError("the server stopped" + self.said()) from None
 
     def receive(self, timeout: float) -> dict[str, Any]:
-        try:
-            message = self.inbox.get(timeout=timeout)
-        except queue.Empty:
-            raise McpError(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
+        deadline = time.monotonic() + timeout
+        while True:                            # short waits: on Windows Ctrl+C cannot cut one long wait short
+            try:
+                message = self.inbox.get(timeout=max(0.0, min(0.25, deadline - time.monotonic())))
+                break
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    raise McpError(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
         if message is None:
             try:
                 self.proc.wait(min(timeout, 0.1))

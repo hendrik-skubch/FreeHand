@@ -273,3 +273,60 @@ def test_the_described_detached_job_outlives_its_command(tmp_path, monkeypatch):
     while time.time() < deadline and not (out.exists() and out.read_text().strip()):
         time.sleep(0.2)
     assert out.read_text().strip() == "42"
+
+
+def test_waits_come_in_short_slices_so_ctrl_c_gets_through(monkeypatch):
+    """Python before 3.15 on Windows delivers Ctrl+C only when a wait ends; no wait may be long."""
+    import subprocess
+
+    class Proc:
+        args, waits = ["x"], []
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            raise subprocess.TimeoutExpired(self.args, timeout)
+    proc = Proc()
+    with pytest.raises(subprocess.TimeoutExpired):
+        shellenv.wait(proc, 0.6)
+    assert len(proc.waits) >= 3 and max(proc.waits) <= shellenv.SLICE_S
+    done = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+    assert shellenv.wait(done, 30) == 3
+
+
+def test_ctrl_c_during_the_browser_sign_in_cancels_it(monkeypatch, capsys):
+    from freehand.runtime import auth
+    waits, closed = [], []
+
+    class Done:
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) == 3:
+                raise KeyboardInterrupt
+            return False
+
+    class Callback:
+        def __init__(self, state, port):
+            self.done, self.redirect_uri = Done(), "http://127.0.0.1:1/cb"
+
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(auth, "_Callback", Callback)
+    assert cli.main(["login", "--no-browser"]) == 1
+    assert "Sign-in cancelled." in capsys.readouterr().err
+    assert closed and max(waits) <= 0.25
+
+
+def test_an_mcp_reply_is_waited_for_in_short_slices(monkeypatch):
+    import queue
+
+    class Inbox:
+        timeouts = []
+
+        def get(self, timeout=None):
+            self.timeouts.append(timeout)
+            raise queue.Empty
+    server = mcp.Stdio.__new__(mcp.Stdio)
+    server.inbox, server.said = Inbox(), lambda: ""
+    with pytest.raises(mcp.McpError, match="no answer from the server in 0.6 seconds"):
+        server.receive(0.6)
+    assert len(Inbox.timeouts) >= 3 and max(Inbox.timeouts) <= 0.25
